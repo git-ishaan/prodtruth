@@ -1,0 +1,53 @@
+{
+  "name": "prodtruth",
+  "version": "0.1.0",
+  "description": "Give coding agents production facts about each function: how often it runs, how often it fails, and whether anything calls it at all.",
+  "keywords": [
+    "mcp",
+    "model context protocol",
+    "sentry",
+    "opentelemetry",
+    "coding agent",
+    "claude code",
+    "telemetry",
+    "hot path"
+  ],
+  "license": "MIT",
+  "author": "git-ishaan",
+  "type": "module",
+  "bin": {
+    "prodtruth": "dist/src/bin.js"
+  },
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/git-ishaan/prodtruth.git"
+  },
+  "homepage": "https://github.com/git-ishaan/prodtruth#readme",
+  "bugs": {
+    "url": "https://github.com/git-ishaan/prodtruth/issues"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test \"dist/test/*.test.js\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "typescript": "7.0.2"
+  }
+}

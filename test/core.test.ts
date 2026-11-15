@@ -172,3 +172,55 @@ test("prodtruth.json is validated, and token settings must be variable names", (
   assert.throws(() => parseConfig(JSON.stringify({})), /no telemetry source/);
   assert.throws(() => parseConfig(JSON.stringify({ import: "a.csv", datadog: { site: "datadoghq.eu" } })), /datadog needs tokenEnv, or apiKeyEnv and appKeyEnv/);
 });
+
+test("regressions found on real code in Phase 0 (click, cobra, promptdiff, ctxbloat)", () => {
+  // Multi-line Python signature closing at the def's indentation; docstrings with indented lines; @overload stubs.
+  const py = `class Editor:
+    """Edits.
+
+    More text.
+    """
+
+    def __init__(
+        self,
+        editor=None,
+    ) -> None:
+        self.editor = editor
+        self.env = None
+
+    def edit(self):
+        return 1
+
+
+@t.overload
+def get(silent: t.Literal[False] = False) -> Context: ...
+
+
+@t.overload
+def get(silent: bool = ...) -> Context | None: ...
+
+
+def get(silent=False):
+    try:
+        return 1
+    except IndexError:
+        return None
+`;
+  const ps = extractSymbols("a.py", py).map((s) => `${s.qualified}:${s.start}-${s.end}`);
+  assert.deepEqual(ps, ["Editor.__init__:7-12", "Editor.edit:14-15", "get:19-19", "get:23-23", "get:26-30"]);
+  const pr = repoIndex("/r", ["a.py"], () => py);
+  const base = { windowStart: "2026-11-01T00:00:00Z", windowEnd: "2026-11-15T00:00:00Z", source: "span-import" as const, calls: 1 };
+  assert.equal(mapObservation({ ...base, file: "/app/a.py", function: "get" }, pr).symbol?.start, 26, "the definition that runs, not an overload stub");
+  assert.equal(mapObservation({ ...base, file: "/app/a.py", function: "get", line: 28 }, pr).symbol?.start, 26);
+  // A quote inside a regex literal and nested template literals don't swallow the rest of the file.
+  const ts = 'const esc = (s: string) => s.replace(/"/g, "&quot;");\nconst html = (xs: string[]) => `<ul>${xs.map((x) => `<li>${x}</li>`).join("")}</ul>`;\nexport function after() {\n  return 1;\n}\n';
+  assert.deepEqual(extractSymbols("a.ts", ts).map((s) => s.name), ["esc", "html", "after"]);
+  // Methods with object-literal return types.
+  const cls = "export class Store {\n  save(s: string): { replaced: boolean; identical: boolean } {\n    return { replaced: false, identical: true };\n  }\n}\n";
+  assert.deepEqual(extractSymbols("s.ts", cls).map((s) => `${s.qualified}:${s.start}-${s.end}`), ["Store.save:2-4"]);
+  // Go: a package function and a method with the same name; a bare name is the package function.
+  const go = "package cobra\n\nfunc (c *Command) MarkFlagRequired(name string) error {\n\treturn nil\n}\n\nfunc MarkFlagRequired(flags *FlagSet, name string) error {\n\treturn nil\n}\n";
+  const gr = repoIndex("/r", ["shell.go"], () => go);
+  assert.equal(mapObservation({ ...base, file: "/build/shell.go", function: "github.com/spf13/cobra.MarkFlagRequired" }, gr).symbol?.start, 7);
+  assert.equal(mapObservation({ ...base, file: "/build/shell.go", function: "github.com/spf13/cobra.(*Command).MarkFlagRequired" }, gr).symbol?.start, 3);
+});

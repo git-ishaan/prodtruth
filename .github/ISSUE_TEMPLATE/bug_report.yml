@@ -1,0 +1,24 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: [bug]
+body:
+  - type: input
+    id: command
+    attributes:
+      label: Command or MCP tool
+      placeholder: prodtruth check
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Leave out tokens and anything from your telemetry you can't share.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: prodtruth version, telemetry source, Node version, OS
+      placeholder: prodtruth 0.1.0, Sentry + span import, Node 24.11, Linux

@@ -1,0 +1,22 @@
+name: Telemetry that doesn't map
+description: A frame or span row that maps to the wrong function, or to none
+labels: [mapping]
+body:
+  - type: input
+    id: reported
+    attributes:
+      label: How the telemetry reports it (file and function)
+      placeholder: /srv/app/billing/charge.py · billing.charge.ChargeService.charge
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: The function's definition (a few lines are enough)
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: got
+    attributes:
+      label: What prodtruth check said

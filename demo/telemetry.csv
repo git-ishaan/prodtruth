@@ -1,0 +1,9 @@
+file,function,calls,errors,p50ms,p95ms,windowStart,windowEnd,release
+/app/src/billing/charge.ts,chargeCard,580000000,1218000,42,180,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/app/src/billing/charge.ts,refund,120000,600,30,90,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/app/src/billing/charge.ts,Invoices.render,2000000,0,8,25,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/app/src/api/routes.ts,handleCharge,580000000,1218000,45,190,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/app/src/api/routes.ts,health,40320,0,1,2,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/srv/worker/jobs.py,jobs.Reconciler.reconcile,90000,2700,5,40,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/srv/worker/jobs.py,jobs.Reconciler.run,900,0,400,900,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0
+/go/src/github.com/acme/svc/gateway/handler.go,github.com/acme/svc/gateway.(*Server).ServeCharge,580000000,0,2,9,2026-11-01T00:00:00Z,2026-11-15T00:00:00Z,v1.0.0

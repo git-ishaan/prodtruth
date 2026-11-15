@@ -1,0 +1,9 @@
+{
+  "import": ["demo/telemetry.csv"],
+  "pathMap": [
+    { "from": "/app/", "to": "demo/" },
+    { "from": "/srv/", "to": "demo/" }
+  ],
+  "windowDays": 14,
+  "cacheTtlSeconds": 3600
+}

@@ -4,6 +4,6 @@ export async function handleCharge(body: { customer: string; cents: number }) {
   return { id: await chargeCard(body.customer, body.cents) };
 }
 
-export function health() {
+export function health(): string {
   return "ok";
 }

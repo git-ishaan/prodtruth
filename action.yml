@@ -1,0 +1,78 @@
+name: prodtruth PR impact
+description: Comment on a pull request with the hot and error-prone functions it touches, from your team's production telemetry.
+author: git-ishaan
+branding:
+  icon: activity
+  color: orange
+
+inputs:
+  base:
+    description: Base revision to compare with. Default is the pull request's base branch.
+    required: false
+    default: ""
+  always:
+    description: '"true" comments even when nothing hot or error-prone is touched'
+    required: false
+    default: "false"
+  github-token:
+    description: Token for commenting (needs pull-requests write)
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  hot:
+    description: Number of hot functions touched
+    value: ${{ steps.impact.outputs.hot }}
+  error-prone:
+    description: Number of error-prone functions touched
+    value: ${{ steps.impact.outputs.errorProne }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Install prodtruth
+      shell: bash
+      run: npm ci --prefix "$GITHUB_ACTION_PATH" --no-audit --no-fund
+
+    - name: Find what the PR touches
+      id: impact
+      shell: bash
+      env:
+        BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+        ALWAYS: ${{ inputs.always }}
+      run: |
+        set -euo pipefail
+        git fetch --quiet --no-tags origin "$BASE" || true
+        flags=()
+        [ "$ALWAYS" = "true" ] && flags+=(--always)
+        node "$GITHUB_ACTION_PATH/dist/src/bin.js" comment "$BASE" --json "${flags[@]}" > "$RUNNER_TEMP/prodtruth.json"
+        node -e '
+          const r = require(process.argv[1]);
+          require("fs").writeFileSync(process.argv[2], r.comment ?? "");
+          require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `hot=${r.impact.hot.length}\nerrorProne=${r.impact.errorProne.length}\n`);
+        ' "$RUNNER_TEMP/prodtruth.json" "$RUNNER_TEMP/prodtruth.md"
+
+    - name: Comment
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        body="$RUNNER_TEMP/prodtruth.md"
+        # One comment per PR, updated in place (found by its hidden marker).
+        existing=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq '.[] | select(.body | startswith("<!-- prodtruth:pr-impact -->")) | .id' | head -n 1)
+        if [ ! -s "$body" ]; then
+          echo "Nothing hot or error-prone touched; no comment."
+          exit 0
+        fi
+        if [ -n "$existing" ]; then
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F body=@"$body" > /dev/null
+          echo "Updated comment $existing"
+        else
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+        fi

@@ -60,7 +60,11 @@ export function windowLabel(start: string, end: string): string {
 export function guidance(labels: Label[], f: Pick<Facts, "calls" | "errors">): string {
   const parts: string[] = [];
   if (labels.includes("hot")) parts.push(`Hot path (about ${Math.round(f.calls!.perMinute).toLocaleString("en-US")} calls/min). Keep behavior identical, add or run tests before refactoring, and measure before "optimizing".`);
-  if (labels.includes("error-prone")) parts.push(`Error-prone (${f.errors!.rate !== undefined ? `${(f.errors!.rate * 100).toFixed(2)}% of calls fail` : `about ${Math.round(f.errors!.perDay)} errors/day`}). Read the top issues before changing error handling here.`);
+  if (labels.includes("error-prone")) {
+    // Either threshold can trigger the label, so show both numbers.
+    const perDay = `about ${Math.round(f.errors!.perDay).toLocaleString("en-US")} errors/day`;
+    parts.push(`Error-prone (${f.errors!.rate !== undefined ? `${(f.errors!.rate * 100).toFixed(2)}% of calls fail, ${perDay}` : perDay}). Read the top issues before changing error handling here.`);
+  }
   if (labels.includes("unobserved")) parts.push(UNOBSERVED_CAVEAT);
   if (!parts.length) parts.push(f.calls ? "Runs in production, but isn't hot or error-prone. Normal care." : f.errors ? "Has errors in production; no call counts available." : "No production data for this symbol.");
   return parts.join(" ");

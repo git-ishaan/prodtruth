@@ -1,7 +1,7 @@
 import { provider } from "./provider";
 
 export async function chargeCard(customer: string, cents: number): Promise<string> {
-  const res = await provider.charge(customer, cents);
+  const res = await provider.charge(customer, Math.round(cents));
   if (!res.ok) throw new Error("charge failed");
   return res.id;
 }

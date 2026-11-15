@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Observation } from "./observations.js";
-import { extractSymbols, symbolAt, type Symbol } from "./symbols.js";
+import { extractSymbols, langOf, symbolAt, type Symbol } from "./symbols.js";
 
 export interface PathRule {
   from: string;
@@ -116,7 +116,7 @@ export function functionCandidates(reported: string): { owner?: string; name?: s
   const name = parts.at(-1)!.replace(/\$\d+$/, "").replace(/^lambda\$(\w+)\$\d+$/, "$1");
   const owner = parts.length > 1 ? parts.at(-2) : undefined;
   // A lowercase "owner" in dotted names is usually a module or package, not a class: keep it only if it looks like a type.
-  const ownerIsType = owner !== undefined && (/^[A-Z]/.test(owner) || reported.includes("::") || reported.includes("#"));
+  const ownerIsType = owner !== undefined && (/^_*[A-Z]/.test(owner) || reported.includes("::") || reported.includes("#"));
   return { name, ...(ownerIsType ? { owner } : {}) };
 }
 
@@ -136,10 +136,15 @@ export function mapObservation(obs: Observation, repo: Repo, rules: PathRule[] =
   if (!file) return { obs, reason: f.reason ?? "file not in the repository" };
   const syms = repo.symbols(file);
   const { owner, name } = functionCandidates(obs.function);
+  // A name defined more than once in the same scope (Python @overload stubs, redefinitions): the last one is what runs.
+  const runs = (list: Symbol[]) => list.filter((s) => s.qualified === list.at(-1)!.qualified).length === list.length ? list.at(-1) : undefined;
   if (owner && name) {
     const q = syms.filter((s) => s.qualified === `${owner}.${name}`);
-    if (q.length === 1) return { obs, file, symbol: q[0]! };
+    if (q.length === 1 || (q.length > 1 && !obs.line)) return { obs, file, symbol: runs(q) ?? q[0]! };
+    const at = q.find((s) => obs.line && s.start <= obs.line && obs.line <= s.end);
+    if (at) return { obs, file, symbol: at };
   }
+  let ambiguous = 0;
   if (name) {
     const bare = syms.filter((s) => s.name === name);
     if (bare.length === 1) return { obs, file, symbol: bare[0]! };
@@ -147,12 +152,22 @@ export function mapObservation(obs: Observation, repo: Repo, rules: PathRule[] =
       const at = bare.find((s) => s.start <= obs.line! && obs.line! <= s.end);
       if (at) return { obs, file, symbol: at };
     }
+    if (bare.length > 1 && !obs.line) {
+      const last = runs(bare);
+      if (last) return { obs, file, symbol: last };
+      // Go and V8 name methods with their type ("(*T).M", "Class.method"), so a bare name there is a top-level function.
+      const lang = langOf(file);
+      const top = bare.filter((s) => s.qualified === name);
+      if (!owner && (lang === "go" || lang === "js") && top.length === 1) return { obs, file, symbol: top[0]! };
+      ambiguous = bare.length;
+    }
   }
   // Anonymous or renamed functions: the line number, if the frame has one.
   if (obs.line) {
     const at = symbolAt(syms, obs.line);
     if (at) return { obs, file, symbol: at };
   }
+  if (ambiguous) return { obs, file, reason: `ambiguous: ${ambiguous} functions named ${name} in ${file}; a class-qualified name or a line number would pick one` };
   return { obs, file, reason: name ? `function ${obs.function} not found in ${file} (renamed or moved since that release?)` : `no function name${obs.line ? " and no function at that line" : ""}` };
 }
 

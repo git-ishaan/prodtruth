@@ -24,6 +24,39 @@ export function langOf(path: string): Lang | undefined {
   return undefined;
 }
 
+function skipQuote(src: string, i: number): number {
+  const q = src[i];
+  for (i++; i < src.length && src[i] !== q && src[i] !== "\n"; i++) if (src[i] === "\\") i++;
+  return i + 1;
+}
+
+/** Index just past a JS template literal starting at `i`, following `${…}` expressions and nested templates. */
+function skipTemplate(src: string, i: number): number {
+  for (i++; i < src.length; i++) {
+    if (src[i] === "\\") i++;
+    else if (src[i] === "`") return i + 1;
+    else if (src[i] === "$" && src[i + 1] === "{") i = skipExpr(src, i + 2) - 1;
+  }
+  return i;
+}
+
+function skipExpr(src: string, i: number): number {
+  let depth = 1;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === "'" || c === '"') i = skipQuote(src, i);
+    else if (c === "`") i = skipTemplate(src, i);
+    else if (c === "/" && src[i + 1] === "/") while (i < src.length && src[i] !== "\n") i++;
+    else if (c === "/" && src[i + 1] === "*") i = src.indexOf("*/", i + 2) < 0 ? src.length : src.indexOf("*/", i + 2) + 2;
+    else {
+      if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) return i + 1;
+      i++;
+    }
+  }
+  return i;
+}
+
 /** Strips string and comment contents so braces inside them don't count. Keeps line structure. */
 function codeOnly(src: string, lang: Lang): string {
   let out = "";
@@ -41,9 +74,17 @@ function codeOnly(src: string, lang: Lang): string {
       continue;
     }
     if (lang !== "py" && two === "/*") {
+      out += "  ";
       i += 2;
-      while (i < n && src.slice(i, i + 2) !== "*/") out += src[i] === "\n" ? "\n" : "", i++;
+      while (i < n && src.slice(i, i + 2) !== "*/") out += src[i] === "\n" ? "\n" : " ", i++;
+      out += "  ";
       i += 2;
+      continue;
+    }
+    if (c === "`" && lang === "js") {
+      const j = skipTemplate(src, i);
+      out += `\`${src.slice(i + 1, j - 1).replace(/[^\n]/g, " ")}\``;
+      i = j;
       continue;
     }
     if (c === '"' || c === "'" || c === "`") {
@@ -53,17 +94,19 @@ function codeOnly(src: string, lang: Lang): string {
         i++;
         continue;
       }
+      // String contents become spaces: braces inside them don't count, and the layout (indentation) survives.
       const triple = lang === "py" && src.slice(i, i + 3) === c.repeat(3);
       const end = triple ? c.repeat(3) : c;
-      out += c;
-      i += triple ? 3 : 1;
-      while (i < n && src.slice(i, i + end.length) !== end) {
-        if (src[i] === "\\") i++;
-        if (src[i] === "\n") out += "\n";
-        else if (c === "`" && src.slice(i, i + 2) === "${") out += ""; // template expressions are rare in signatures; ignore
+      out += end;
+      i += end.length;
+      // Ordinary quotes can't span lines; stopping at the newline limits the damage of a quote inside a regex literal.
+      while (i < n && src.slice(i, i + end.length) !== end && (triple || c === "`" || src[i] !== "\n")) {
+        if (src[i] === "\\" && src[i + 1] !== "\n") (out += " "), i++;
+        out += src[i] === "\n" ? "\n" : " ";
         i++;
       }
-      out += c;
+      if (src[i] === "\n" && !triple && c !== "`") continue;
+      out += end;
       i += end.length;
       continue;
     }
@@ -75,10 +118,19 @@ function codeOnly(src: string, lang: Lang): string {
 
 /** End line (1-based) of a brace block that opens on or after `startIdx` (0-based line). */
 function braceEnd(lines: string[], startIdx: number): number {
+  // The body opens with the "{" that ends the signature; braces before it belong to types ("): { a: T } {").
+  for (let i = startIdx; i < Math.min(lines.length, startIdx + 12); i++) {
+    if (/\{\s*$/.test(lines[i]!)) return countFrom(lines, i, lines[i]!.lastIndexOf("{"));
+    if (/[;}]\s*$/.test(lines[i]!)) break;
+  }
+  return countFrom(lines, startIdx, 0);
+}
+
+function countFrom(lines: string[], startIdx: number, col: number): number {
   let depth = 0;
   let opened = false;
   for (let i = startIdx; i < lines.length; i++) {
-    for (const ch of lines[i]!) {
+    for (const ch of i === startIdx ? lines[i]!.slice(col) : lines[i]!) {
       if (ch === "{") (depth++, (opened = true));
       else if (ch === "}") depth--;
       if (opened && depth === 0) return i + 1;
@@ -92,8 +144,18 @@ function braceEnd(lines: string[], startIdx: number): number {
 
 function indentEnd(lines: string[], startIdx: number): number {
   const indent = lines[startIdx]!.match(/^\s*/)![0].length;
-  let last = startIdx;
-  for (let i = startIdx + 1; i < lines.length; i++) {
+  // A signature can span lines and close at the def's own indentation ("    ) -> int:"); the body starts after it.
+  let sigEnd = startIdx;
+  let depth = 0;
+  for (let i = startIdx; i < lines.length; i++) {
+    for (const ch of lines[i]!) depth += ch === "(" || ch === "[" ? 1 : ch === ")" || ch === "]" ? -1 : 0;
+    sigEnd = i;
+    if (depth <= 0 && /:\s*$/.test(lines[i]!)) break;
+    // A one-line definition ("def f(x) -> int: ...", an @overload stub) has no indented body.
+    if (depth <= 0 && /:\s*\S/.test(lines[i]!.slice(lines[i]!.lastIndexOf(")") + 1))) return i + 1;
+  }
+  let last = sigEnd;
+  for (let i = sigEnd + 1; i < lines.length; i++) {
     const l = lines[i]!;
     if (!l.trim()) continue;
     if (l.match(/^\s*/)![0].length <= indent) break;
@@ -131,16 +193,17 @@ export function extractSymbols(file: string, src: string): Symbol[] {
       }
       if ((m = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/.exec(l))) add(m[1]!, undefined, i, braceEnd(lines, i));
       else if ((m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>)/.exec(l))) add(m[1]!, undefined, i, braceEnd(lines, i));
-      else if (owner && memberLevel(l) && (m = /^\s*(?:(?:public|private|protected|static|async|override|readonly|get|set|declare)\s+)*\*?\s*(#?[A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)?\s*(?::\s*[^{;]+)?\{?\s*$/.exec(l)) && !JS_KEYWORDS.has(m[1]!)) add(m[1]!, owner, i, braceEnd(lines, i));
+      // A class member line "name(…" ending in "{" (body), or "(" / "," (parameters continue on the next lines).
+      else if (owner && memberLevel(l) && (m = /^\s*(?:(?:public|private|protected|static|async|override|readonly|get|set|declare)\s+)*\*?\s*(#?[A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(.*[{(,]\s*$/.exec(l)) && !JS_KEYWORDS.has(m[1]!)) add(m[1]!, owner, i, braceEnd(lines, i));
       else if (owner && memberLevel(l) && (m = /^\s*(?:(?:public|private|protected|static|readonly)\s+)*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.exec(l))) add(m[1]!, owner, i, braceEnd(lines, i));
     } else if (lang === "py") {
       if ((m = /^(\s*)class\s+([A-Za-z_]\w*)/.exec(l))) {
-        scopes.push({ name: m[2]!, end: indentEnd(raw, i), indent: indentOf(l) });
+        scopes.push({ name: m[2]!, end: indentEnd(lines, i), indent: indentOf(l) });
         continue;
       }
       if ((m = /^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(l))) {
         // Only methods directly inside a class get its name; nested functions keep their own.
-        add(m[2]!, memberLevel(l) ? scopes.at(-1)!.name : undefined, i, indentEnd(raw, i));
+        add(m[2]!, memberLevel(l) ? scopes.at(-1)!.name : undefined, i, indentEnd(lines, i));
       }
     } else if (lang === "go") {
       if ((m = /^func\s+(?:\(\s*(?:\w+\s+)?\*?\s*([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)\s*)?([A-Za-z_]\w*)\s*[[(]/.exec(l))) add(m[2]!, m[1], i, braceEnd(lines, i));

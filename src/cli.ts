@@ -1,8 +1,14 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Cache, cachePath } from "./cache.js";
-import { renderComment } from "./comment.js";
+import { renderAnnotations, renderComment } from "./comment.js";
+import { createDemo, DEMO_NOW } from "./demo.js";
+import { renderHeatmap } from "./heatmap.js";
+import { handleHook, installHook } from "./hook.js";
+import { mentions, prune, renderPrune } from "./prune.js";
+import { langOf } from "./symbols.js";
 import { CONFIG_FILE, ConfigError, INIT_CONFIG, loadConfig, type Config } from "./config.js";
 import { errorProne, factsFor, hotPaths, load, prImpact, QueryError, unobserved, type Loaded } from "./engine.js";
 import type { Facts } from "./facts.js";
@@ -24,12 +30,19 @@ Usage
   prodtruth impact [base]        functions a branch changes or removes, with their facts
   prodtruth comment [base]       the pull request comment for that impact (Markdown)
   prodtruth check                sources, malformed rows, and how much telemetry maps to code
+  prodtruth prune                functions that look safe to delete, ranked by confidence (Markdown checklist)
+  prodtruth map                  write a production heatmap of the code (HTML)
+  prodtruth annotate [base]      GitHub Actions annotations on the changed lines a PR touches
+  prodtruth hook                 Claude Code hook: facts for the file the agent reads or edits (JSON on stdin)
+  prodtruth hook --install       add that hook to .claude/settings.json
+  prodtruth demo [dir]           try it on a demo service with made-up telemetry (no setup)
 
 Options
   --import <file>                with init: the span-stats file (default telemetry/spans.csv)
   --sentry <org/project>         with init: add Sentry
   --limit <n>                    how many to list
   --always                       with comment: print a comment even when nothing hot is touched
+  --out <file>                   with map: where to write (default prodtruth-map.html)
   --refresh                      ignore the cache and query backends again
   --json                         machine-readable output
   --quiet, --plain, --no-color   output modes (also NO_COLOR)
@@ -45,6 +58,8 @@ export interface CliIo {
   isTTY: boolean;
   /** For serve: starts the MCP server on stdio (tests replace it). */
   serve?: (deps: { load: (refresh: boolean) => Promise<Loaded>; version: string }) => Promise<void>;
+  /** For hook: all of stdin. */
+  stdin?: () => Promise<string>;
   now?: () => Date;
 }
 
@@ -54,7 +69,7 @@ const num = (x: number) => Math.round(x).toLocaleString("en-US");
 
 export function describe(f: Facts, plain: boolean): string {
   const dot = plain ? ", " : " · ";
-  const mark = (l: string) => (plain ? `[${l}]` : l === "hot" ? "🔥 hot" : l === "error-prone" ? "⚠️ error-prone" : "💤 unobserved");
+  const mark = (l: string) => (plain ? `[${l}]` : l === "hot" ? "🔥 hot" : l === "error-prone" ? "⚠️ error-prone" : l === "scheduled" ? "⏰ scheduled" : l === "flag-off" ? "🚩 flag off" : "💤 unobserved");
   const lines = [`${f.symbol}  (lines ${f.lines[0]}–${f.lines[1]})${f.labels.length ? `  ${f.labels.map(mark).join(" ")}` : ""}`];
   const stats = [f.calls ? `${num(f.calls.perMinute)} calls/min (${num(f.calls.total)} total)` : "", f.errors ? `${f.errors.rate !== undefined ? `${(f.errors.rate * 100).toFixed(2)}% errors` : `${num(f.errors.perDay)} errors/day`} (${num(f.errors.total)})` : "", f.latency?.p95ms !== undefined ? `p95 ${f.latency.p95ms} ms` : ""].filter(Boolean);
   if (stats.length) lines.push(`  ${stats.join(dot)}`);
@@ -92,6 +107,8 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
         sentry: { type: "string" },
         limit: { type: "string" },
         always: { type: "boolean", default: false },
+        out: { type: "string" },
+        install: { type: "boolean", default: false },
         refresh: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         quiet: { type: "boolean", default: false },
@@ -112,6 +129,25 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
   const plain = v.plain || v["no-color"] || Boolean(io.env.NO_COLOR) || !io.isTTY;
   const now = io.now ?? (() => new Date());
   try {
+    if (command === "demo") return await runDemo(rest[0], io, plain);
+    if (command === "hook" && !v.install) {
+      // A hook must never get in the agent's way: any problem means no output.
+      try {
+        const raw = io.stdin ? await io.stdin() : "";
+        const root = repoRoot(io.cwd);
+        const cfg = loadConfig(root);
+        const l = loader(root, cfg, io.env, now);
+        try {
+          const out = await handleHook(raw, root, () => l.load(false), l.cache);
+          if (out) io.stdout(out);
+        } finally {
+          l.cache.close();
+        }
+      } catch (err) {
+        io.stderr(`prodtruth hook: ${(err as Error).message}`);
+      }
+      return 0;
+    }
     const root = repoRoot(io.cwd);
     const limit = v.limit === undefined ? undefined : Number(v.limit);
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 1000)) throw new UsageError("--limit must be a whole number from 1 to 1000.");
@@ -142,6 +178,11 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
       return 0;
     }
 
+    if (command === "hook" && v.install) {
+      const r = installHook(root);
+      io.stdout(r.added ? `added the prodtruth hook to ${r.path} (after Read, before Edit and Write)` : `${r.path} already has the prodtruth hook`);
+      return 0;
+    }
     const cfg = loadConfig(root);
     const l = loader(root, cfg, io.env, now);
     try {
@@ -178,6 +219,23 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
           out(u, () => (u.candidates.length ? `${u.caveat}\nWindow: ${u.window}\n\n${u.candidates.map((f) => `${f.symbol}  (lines ${f.lines[0]}–${f.lines[1]})`).join("\n")}` : "No unobserved functions in traced files."));
           return 0;
         }
+        case "prune": {
+          const r = prune(data, limit ?? 50);
+          out(r, () => renderPrune(r));
+          return 0;
+        }
+        case "map": {
+          const file = v.out ?? "prodtruth-map.html";
+          const h = renderHeatmap(data, basename(root));
+          writeFileSync(join(io.cwd, file), h.html);
+          out({ file: join(io.cwd, file), files: h.files, functions: h.functions, ranShare: h.ranShare }, () => `wrote ${file}: ${h.functions} functions in ${h.files} traced files, ${Math.round(h.ranShare * 100)}% of their code ran in production`);
+          return 0;
+        }
+        case "annotate": {
+          const base = rest[0] ?? defaultBase(root);
+          for (const a of renderAnnotations(prImpact(data, base))) io.stdout(a);
+          return 0;
+        }
         case "impact":
         case "comment": {
           const base = rest[0] ?? defaultBase(root);
@@ -212,7 +270,7 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
           out(report, () =>
             [
               "Sources",
-              ...data.sources.map((s) => `  ${s.name}: ${s.rows} row${s.rows === 1 ? "" : "s"}${s.cachedAgeSeconds !== undefined ? ` (cached ${s.cachedAgeSeconds}s ago)` : ""}${s.error ? `  ${s.error}` : ""}`),
+              ...data.sources.map((s) => `  ${s.name}: ${s.rows} row${s.rows === 1 ? "" : "s"}${s.cachedAgeSeconds !== undefined ? ` (cached ${s.cachedAgeSeconds}s ago)` : ""}${s.note ? ` (${s.note})` : ""}${s.error ? `  ${s.error}` : ""}`),
               "",
               `Mapped ${data.mapped.length} of ${total} observations to functions at HEAD (${head(root).slice(0, 7)}).`,
               `Top functions by calls: ${topMapped} of ${topN.length} mapped (${Math.round(report.topFunctions.share * 100)}%; the target is 90%).`,
@@ -235,5 +293,61 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
     }
     io.stderr(`prodtruth: unexpected error: ${(err as Error).stack ?? String(err)}`);
     return 2;
+  }
+}
+
+/** N1: the demo story, computed for real on the demo repository. */
+async function runDemo(dirArg: string | undefined, io: CliIo, plain: boolean): Promise<number> {
+  const dir = dirArg ? resolve(io.cwd, dirArg) : mkdtempSync(join(tmpdir(), "prodtruth-demo-"));
+  if (dirArg && existsSync(dir) && readdirSync(dir).length) throw new UsageError(`${dir} isn't empty; pass a new or empty directory.`);
+  createDemo(dir);
+  const cfg = loadConfig(dir);
+  const env = { ...io.env, PRODTRUTH_CACHE_DIR: mkdtempSync(join(tmpdir(), "prodtruth-demo-cache-")) };
+  const l = loader(dir, cfg, env, () => DEMO_NOW);
+  try {
+    const data = await l.load(true);
+    const all = data.repo.files.flatMap((f) => data.repo.symbols(f).map((s) => ({ s, f: data.facts.get(`${s.file}#${s.qualified}`) })));
+    // What a static view sees: functions nothing in the repository's code calls or mentions.
+    const uncalled = all.filter(({ s }) => !mentions(dir, s.name).some((m) => langOf(m.file) && !(m.file === s.file && m.line >= s.start && m.line <= s.end)));
+    // Busiest first, then quiet-on-purpose, then the rest.
+    uncalled.sort((a, b) => (b.f?.calls?.perMinute ?? (b.f?.quiet ? -1 : -2)) - (a.f?.calls?.perMinute ?? (a.f?.quiet ? -1 : -2)));
+    const pr = prune(data);
+    const sure = new Set(pr.candidates.filter((c) => c.confidence === "high").map((c) => c.symbol));
+    const b = (s: string) => (plain ? s : `\x1b[1m${s}\x1b[0m`);
+    const dim = (s: string) => (plain ? s : `\x1b[2m${s}\x1b[0m`);
+    const width = Math.max(...uncalled.map(({ s }) => s.qualified.length));
+    const verdict = (f: Facts | undefined, id: string) => {
+      if (f?.calls) return `${f.labels.includes("hot") ? "🔥 hot," : "runs,"} ${num(f.calls.perMinute)} calls/min   KEEP: called from outside this repository`;
+      if (f?.labels.includes("scheduled")) return `⏰ scheduled (${f.quiet})   KEEP`;
+      if (f?.labels.includes("flag-off")) return `🚩 behind an off flag (${f.quiet})   KEEP`;
+      if (sure.has(id)) return `💤 0 calls in 14 days, file is busy, not scheduled   safe to delete (ask first)`;
+      return f?.labels.includes("unobserved") ? "💤 no calls in the window   ask before deleting" : "no production data";
+    };
+    io.stdout(
+      [
+        b("prodtruth demo") + dim(`  a small payments service with 14 days of made-up production telemetry`),
+        dim(`repository: ${dir}`),
+        "",
+        `${b("1.")} A coding agent is asked to "delete dead code". Nothing in this repository calls these ${uncalled.length} functions:`,
+        ...uncalled.map(({ s }) => `     ${s.file}#${s.qualified}`),
+        "",
+        `${b("2.")} prodtruth adds what production knows:`,
+        ...uncalled.map(({ s, f }) => `     ${s.qualified.padEnd(width)}   ${verdict(f, `${s.file}#${s.qualified}`)}`),
+        "",
+        `   Going by the code alone, all ${uncalled.length} look deletable. Production uses ${uncalled.filter(({ f }) => f?.calls || f?.quiet).length} of them; ${uncalled.filter(({ s }) => sure.has(`${s.file}#${s.qualified}`)).length} can go (ask first).`,
+        "",
+        `${b("3.")} Try it there:`,
+        `     cd ${dir}`,
+        "     npx prodtruth facts src/billing/webhooks.ts      facts for every function in a file",
+        "     npx prodtruth prune                              the deletion checklist",
+        "     npx prodtruth map && open prodtruth-map.html     the production heatmap",
+        "     claude mcp add prodtruth -- npx -y prodtruth serve",
+        "",
+        dim("To use it on your own code: npx prodtruth init (in your repository)."),
+      ].join("\n"),
+    );
+    return 0;
+  } finally {
+    l.cache.close();
   }
 }

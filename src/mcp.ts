@@ -21,7 +21,9 @@ export const INSTRUCTIONS = [
   "- hot: keep behavior identical. Add or run tests first, measure before optimizing, and say in your summary that this is a hot path.",
   "- error-prone: read the top issues before changing error handling; don't hide errors.",
   "- unobserved: no calls were seen in the window. That is NOT proof it's unused (scheduled jobs, rare paths, flags, unsampled services). Never delete it on that basis alone: tell the user and ask first.",
+  "- scheduled / flag-off: quiet on purpose (a cron job, or a feature flag that's off in production). Not dead code.",
   "- no data: the telemetry doesn't cover this code; nothing is known either way.",
+  "A function that runs in production is used even when nothing in this repository calls it (routes, handlers, reflection, other services).",
   "If release drift is reported (the file changed since the release the data came from), say that the facts may describe older code.",
 ].join("\n");
 
@@ -33,7 +35,7 @@ const factShape = z
     lines: z.tuple([z.number(), z.number()]),
     dataWindow: z.string(),
     sources: z.array(z.string()),
-    labels: z.array(z.enum(["hot", "error-prone", "unobserved"])),
+    labels: z.array(z.enum(["hot", "error-prone", "unobserved", "scheduled", "flag-off"])),
     guidance: z.string(),
   })
   .passthrough();

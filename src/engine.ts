@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { fetchDatadog, fetchHoneycomb, fetchTempo } from "./backends.js";
 import { Cache, cacheKey } from "./cache.js";
 import type { Config } from "./config.js";
-import { buildFacts, guidance, symbolId, UNOBSERVED_CAVEAT, windowLabel, type Facts } from "./facts.js";
+import { buildFacts, guidance, symbolId, UNOBSERVED_CAVEAT, windowLabel, type Facts, type Quiet } from "./facts.js";
 import { changedLines, driftFor, fileAt, head, trackedFiles } from "./git.js";
 import { cleanPath, functionCandidates, loadSourceMap, mapObservation, originalPosition, repoIndex, type Mapped, type Repo, type SourceMap } from "./map.js";
-import { parseImport, SourceError, type Observation } from "./observations.js";
+import { isOtlp, parseImport, parseOtlp, SourceError, type Observation } from "./observations.js";
 import { fetchSentry } from "./sentry.js";
+import { flaggedOff, parseFlags } from "./flags.js";
+import { scheduledFunctions } from "./scheduled.js";
 import { extractSymbols, type Symbol } from "./symbols.js";
 
 export interface SourceStatus {
@@ -17,6 +19,8 @@ export interface SourceStatus {
   /** Seconds since the cached copy was fetched, when it came from the cache. */
   cachedAgeSeconds?: number;
   error?: string;
+  /** Something worth knowing that isn't an error (spans without code attributes). */
+  note?: string;
 }
 
 export interface Loaded {
@@ -31,6 +35,8 @@ export interface Loaded {
   sources: SourceStatus[];
   loadedAt: string;
   thresholds: Config["thresholds"];
+  /** Functions expected to be quiet: scheduled jobs and code behind flags that are off. */
+  quiet: Map<string, Quiet>;
 }
 
 export interface LoadOptions {
@@ -68,10 +74,17 @@ export async function load(root: string, cfg: Config, env: NodeJS.ProcessEnv, o:
       continue;
     }
     try {
-      const r = parseImport(readFileSync(path, "utf8"), file);
+      const text = readFileSync(path, "utf8");
+      const otlp = isOtlp(text, file);
+      const r = otlp ? parseOtlp(text, file) : { ...parseImport(text, file), skipped: 0 };
       observations.push(...r.rows);
       rowErrors.push(...r.errors.map((e) => ({ file, ...e })));
-      sources.push({ name: file, rows: r.rows.length, ...(r.errors.length ? { error: `${r.errors.length} malformed row${r.errors.length === 1 ? "" : "s"} skipped (see prodtruth check)` } : {}) });
+      sources.push({
+        name: file,
+        rows: r.rows.length,
+        ...(r.errors.length ? { error: `${r.errors.length} malformed ${otlp ? "line" : "row"}${r.errors.length === 1 ? "" : "s"} skipped (see prodtruth check)` } : {}),
+        ...(r.skipped ? { note: `${r.skipped.toLocaleString("en-US")} span${r.skipped === 1 ? "" : "s"} without code attributes (code.function.name, code.file.path) not counted` } : {}),
+      });
     } catch (err) {
       sources.push({ name: file, rows: 0, error: (err as Error).message });
     }
@@ -104,8 +117,25 @@ export async function load(root: string, cfg: Config, env: NodeJS.ProcessEnv, o:
   }
   if (!observations.length && sources.every((s) => s.error)) throw new SourceError(`No telemetry could be loaded: ${sources.map((s) => `${s.name}: ${s.error}`).join(" ")}`);
   const all = applySourceMaps(observations, cfg, root).map((x) => mapObservation(x, repo, cfg.pathMap));
-  const { facts, window: w } = buildFacts(all, repo, { thresholds: cfg.thresholds, drift: driftFor(root) });
-  return { root, head: head(root), repo, facts, ...(w ? { window: w } : {}), mapped: all.filter((m) => m.symbol), unmapped: all.filter((m) => !m.symbol), rowErrors, sources, loadedAt: now.toISOString(), thresholds: cfg.thresholds };
+  const quiet = scheduledFunctions(root, repo, cfg.pathMap);
+  if (cfg.flags) {
+    const path = join(root, cfg.flags);
+    if (!existsSync(path)) sources.push({ name: cfg.flags, rows: 0, error: `${cfg.flags} not found. Export your production flag states there (see docs/guide.md, "Feature flags").` });
+    else
+      try {
+        const flags = parseFlags(readFileSync(path, "utf8"), cfg.flags);
+        // Callees are looked up by name among the functions in files the telemetry covers.
+        const names = new Map<string, Symbol[]>();
+        for (const file of new Set(all.filter((m) => m.symbol).map((m) => m.symbol!.file))) for (const s of repo.symbols(file)) names.set(s.name, [...(names.get(s.name) ?? []), s]);
+        for (const [id, q] of flaggedOff(root, repo, flags, cfg.flags, names)) if (!quiet.has(id)) quiet.set(id, q);
+        sources.push({ name: cfg.flags, rows: flags.size, note: `flags, ${[...flags.values()].filter((on) => !on).length} off` });
+      } catch (err) {
+        if (!(err instanceof SourceError)) throw err;
+        sources.push({ name: cfg.flags, rows: 0, error: err.message });
+      }
+  }
+  const { facts, window: w } = buildFacts(all, repo, { thresholds: cfg.thresholds, drift: driftFor(root), quiet });
+  return { root, head: head(root), repo, facts, ...(w ? { window: w } : {}), mapped: all.filter((m) => m.symbol), unmapped: all.filter((m) => !m.symbol), rowErrors, sources, loadedAt: now.toISOString(), thresholds: cfg.thresholds, quiet };
 }
 
 export class QueryError extends Error {
@@ -121,6 +151,8 @@ export class QueryError extends Error {
 function noData(l: Loaded, s: Symbol): Facts {
   const instrumented = [...l.facts.values()].some((f) => f.file === s.file && f.calls);
   const w = l.window;
+  const q = l.quiet.get(symbolId(s));
+  if (q) return { symbol: symbolId(s), file: s.file, name: s.qualified, lines: [s.start, s.end], dataWindow: w ? windowLabel(w.start, w.end) : "no data", windowStart: w?.start ?? "", windowEnd: w?.end ?? "", sources: [], labels: [q.label], quiet: q.why, guidance: guidance([q.label], { quiet: q.why }) };
   return {
     symbol: symbolId(s),
     file: s.file,
@@ -206,7 +238,7 @@ function removedFacts(l: Loaded, s: Symbol): Facts | undefined {
 export interface Impact {
   base: string;
   head: string;
-  touched: (Facts & { change: "modified" | "removed" })[];
+  touched: (Facts & { change: "modified" | "removed"; changedLine?: number })[];
   hot: string[];
   errorProne: string[];
   unobserved: string[];
@@ -215,10 +247,15 @@ export interface Impact {
 /** Symbols a diff touches (added or changed lines on HEAD, removed lines on the base), with their facts. */
 export function prImpact(l: Loaded, base: string, headRev = "HEAD"): Impact {
   const changes = changedLines(l.root, base, headRev);
-  const seen = new Map<string, Facts & { change: "modified" | "removed" }>();
+  const seen = new Map<string, Impact["touched"][number]>();
   const overlaps = (s: Symbol, ranges: [number, number][]) => ranges.some(([a, b]) => a <= s.end && b >= s.start);
   for (const c of changes) {
-    if (c.file) for (const s of l.repo.symbols(c.file).filter((x) => overlaps(x, c.added))) seen.set(symbolId(s), { ...(l.facts.get(symbolId(s)) ?? noData(l, s)), change: "modified" });
+    if (c.file)
+      for (const s of l.repo.symbols(c.file).filter((x) => overlaps(x, c.added))) {
+        // The first changed line inside the function: where a PR annotation lands in the diff.
+        const first = Math.max(s.start, Math.min(...c.added.filter(([a, b]) => a <= s.end && b >= s.start).map(([a]) => a)));
+        seen.set(symbolId(s), { ...(l.facts.get(symbolId(s)) ?? noData(l, s)), change: "modified", changedLine: first });
+      }
     if (c.oldFile && c.removed.length) {
       let old: Symbol[] = [];
       try {

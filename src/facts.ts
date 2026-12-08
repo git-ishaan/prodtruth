@@ -17,7 +17,14 @@ export interface Thresholds {
 
 export const DEFAULT_THRESHOLDS: Thresholds = { hotTopShare: 0.05, hotPerMinute: 1000, errorRate: 0.01, errorsPerDay: 100 };
 
-export type Label = "hot" | "error-prone" | "unobserved";
+export type Label = "hot" | "error-prone" | "unobserved" | "scheduled" | "flag-off";
+
+/** Why a function with no calls is expected to be quiet: it runs on a schedule, or sits behind a flag that's off. */
+export interface Quiet {
+  label: "scheduled" | "flag-off";
+  /** "0 3 1 * * in deploy/ledger-cronjob.yaml", or 'flag "legacy-discount" is off in flags.json'. */
+  why: string;
+}
 
 export interface Drift {
   release: string;
@@ -42,6 +49,8 @@ export interface Facts {
   errors?: { total: number; perDay: number; rate?: number; topIssues: Issue[]; source: Source[] };
   latency?: { p50ms?: number; p95ms?: number };
   labels: Label[];
+  /** For scheduled and flag-off: where the schedule or flag is. */
+  quiet?: string;
   guidance: string;
 }
 
@@ -57,7 +66,7 @@ export function windowLabel(start: string, end: string): string {
   return `${start.slice(0, 10)} to ${end.slice(0, 10)} (${fmtDays(days(Date.parse(end) - Date.parse(start)))})`;
 }
 
-export function guidance(labels: Label[], f: Pick<Facts, "calls" | "errors">): string {
+export function guidance(labels: Label[], f: Pick<Facts, "calls" | "errors" | "quiet">): string {
   const parts: string[] = [];
   if (labels.includes("hot")) parts.push(`Hot path (about ${Math.round(f.calls!.perMinute).toLocaleString("en-US")} calls/min). Keep behavior identical, add or run tests before refactoring, and measure before "optimizing".`);
   if (labels.includes("error-prone")) {
@@ -66,6 +75,8 @@ export function guidance(labels: Label[], f: Pick<Facts, "calls" | "errors">): s
     parts.push(`Error-prone (${f.errors!.rate !== undefined ? `${(f.errors!.rate * 100).toFixed(2)}% of calls fail, ${perDay}` : perDay}). Read the top issues before changing error handling here.`);
   }
   if (labels.includes("unobserved")) parts.push(UNOBSERVED_CAVEAT);
+  if (labels.includes("scheduled")) parts.push(`Runs on a schedule (${f.quiet}), so no calls in the window is expected. Not dead code: keep it unless the schedule is removed too.`);
+  if (labels.includes("flag-off")) parts.push(`Behind a feature flag that's off in production (${f.quiet}), so no calls is expected. Not dead code: ask the user before deleting flagged code.`);
   if (!parts.length) parts.push(f.calls ? "Runs in production, but isn't hot or error-prone. Normal care." : f.errors ? "Has errors in production; no call counts available." : "No production data for this symbol.");
   return parts.join(" ");
 }
@@ -74,6 +85,8 @@ export interface FactsOptions {
   thresholds: Thresholds;
   /** Release (git revision) → drift info, computed by the caller (it needs git). */
   drift: (release: string, file: string) => Drift;
+  /** Functions expected to be quiet (scheduled jobs, flagged-off code), by symbol id. */
+  quiet?: Map<string, Quiet>;
 }
 
 /**
@@ -140,7 +153,9 @@ export function buildFacts(mapped: Mapped[], repo: Repo, o: FactsOptions): { fac
         const existing = facts.get(id);
         if (existing?.calls) continue;
         const f: Facts = existing ?? { symbol: id, file: sym.file, name: sym.qualified, lines: [sym.start, sym.end], dataWindow: windowLabel(window.start, window.end), windowStart: window.start, windowEnd: window.end, sources: [], labels: [], guidance: "" };
-        f.labels.push("unobserved");
+        const q = o.quiet?.get(id);
+        if (q) (f.labels.push(q.label), (f.quiet = q.why));
+        else f.labels.push("unobserved");
         facts.set(id, f);
       }
   for (const f of facts.values()) f.guidance = guidance(f.labels, f);

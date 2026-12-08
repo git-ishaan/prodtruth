@@ -1,6 +1,6 @@
 /** Observations: per-function telemetry from any source, before it's mapped to the current code. */
 
-export type Source = "span-import" | "sentry" | "tempo" | "honeycomb" | "datadog";
+export type Source = "span-import" | "otlp-file" | "sentry" | "tempo" | "honeycomb" | "datadog";
 
 export interface Issue {
   title: string;
@@ -167,4 +167,98 @@ export function parseImport(text: string, name: string): { rows: Observation[]; 
     else rows.push(r);
   }
   return { rows, errors };
+}
+
+type OtlpValue = { stringValue?: string; intValue?: string | number; doubleValue?: number; boolValue?: boolean };
+type OtlpAttr = { key: string; value?: OtlpValue };
+interface OtlpSpan {
+  startTimeUnixNano?: string | number;
+  endTimeUnixNano?: string | number;
+  status?: { code?: number | string };
+  attributes?: OtlpAttr[];
+}
+interface OtlpRequest {
+  resourceSpans?: { resource?: { attributes?: OtlpAttr[] }; scopeSpans?: { spans?: OtlpSpan[] }[]; instrumentationLibrarySpans?: { spans?: OtlpSpan[] }[] }[];
+}
+
+/** Whether a file is OpenTelemetry Collector file-exporter output (one ExportTraceServiceRequest JSON per line). */
+export function isOtlp(text: string, name: string): boolean {
+  if (/\.otlp\.jsonl?$/.test(name)) return true;
+  const first = text.trimStart().slice(0, 200);
+  return first.startsWith("{") && first.includes('"resourceSpans"');
+}
+
+/**
+ * SF3: OpenTelemetry Collector file exporter output → one observation per function (per service and release), from
+ * spans carrying the code attributes (code.function.name / code.function, code.file.path / code.filepath, code.line.number).
+ * Calls are span counts, errors are spans with status ERROR, latency is p50/p95 of span durations. The window covers
+ * every span in the file. Spans without code attributes are counted, not mapped.
+ */
+export function parseOtlp(text: string, name: string): { rows: Observation[]; errors: RowError[]; skipped: number } {
+  const errors: RowError[] = [];
+  const groups = new Map<string, { file: string; function: string; line?: number; service?: string; release?: string; calls: number; errors: number; ms: number[] }>();
+  let skipped = 0;
+  let start = Infinity;
+  let end = -Infinity;
+  const val = (v: OtlpValue | undefined) => (v?.stringValue ?? (v?.intValue !== undefined ? String(v.intValue) : v?.doubleValue !== undefined ? String(v.doubleValue) : undefined));
+  const lines = text.split("\n");
+  lines.forEach((line, i) => {
+    if (!line.trim()) return;
+    let req: OtlpRequest;
+    try {
+      req = JSON.parse(line) as OtlpRequest;
+    } catch (err) {
+      errors.push({ row: i + 1, message: `not JSON: ${(err as Error).message}` });
+      return;
+    }
+    for (const rs of req.resourceSpans ?? []) {
+      const res = new Map((rs.resource?.attributes ?? []).map((a) => [a.key, val(a.value)]));
+      for (const ss of [...(rs.scopeSpans ?? []), ...(rs.instrumentationLibrarySpans ?? [])])
+        for (const span of ss.spans ?? []) {
+          const a = new Map((span.attributes ?? []).map((x) => [x.key, val(x.value)]));
+          const ns = a.get("code.namespace");
+          const fnName = a.get("code.function.name") ?? (a.get("code.function") ? `${ns ? `${ns}.` : ""}${a.get("code.function")}` : undefined);
+          const file = a.get("code.file.path") ?? a.get("code.filepath") ?? (ns && !a.get("code.function.name") ? ns : undefined);
+          const t0 = Number(span.startTimeUnixNano ?? 0) / 1e6;
+          const t1 = Number(span.endTimeUnixNano ?? 0) / 1e6;
+          if (t0 > 0 && t1 >= t0) (start = Math.min(start, t0)), (end = Math.max(end, t1));
+          if (!fnName || !file) {
+            skipped++;
+            continue;
+          }
+          const service = res.get("service.name");
+          const release = res.get("service.version");
+          const key = [file, fnName, service, release].join("\0");
+          const g = groups.get(key) ?? { file, function: fnName, ...(service ? { service } : {}), ...(release ? { release } : {}), calls: 0, errors: 0, ms: [] };
+          const lineNo = Number(a.get("code.line.number") ?? a.get("code.lineno"));
+          if (Number.isInteger(lineNo) && lineNo > 0) g.line ??= lineNo;
+          g.calls++;
+          if (span.status?.code === 2 || span.status?.code === "STATUS_CODE_ERROR") g.errors++;
+          if (t0 > 0 && t1 >= t0) g.ms.push(t1 - t0);
+          groups.set(key, g);
+        }
+    }
+  });
+  if (!groups.size && !skipped && !errors.length) throw new SourceError(`${name}: no spans found. Point "import" at the OpenTelemetry Collector file exporter's output.`);
+  // ponytail: every duration is kept in memory to get exact percentiles; switch to a sketch if files reach millions of spans.
+  const pct = (ms: number[], p: number) => Math.round(ms[Math.min(ms.length - 1, Math.floor(p * (ms.length - 1)))]! * 10) / 10;
+  const windowStart = new Date(Number.isFinite(start) ? start : 0).toISOString();
+  const windowEnd = new Date(Number.isFinite(end) ? Math.max(end, start + 1) : 1).toISOString();
+  const rows: Observation[] = [...groups.values()].map((g) => {
+    const ms = g.ms.sort((x, y) => x - y);
+    return {
+      file: g.file,
+      function: g.function,
+      ...(g.line ? { line: g.line } : {}),
+      calls: g.calls,
+      errors: g.errors,
+      ...(ms.length ? { p50ms: pct(ms, 0.5), p95ms: pct(ms, 0.95) } : {}),
+      windowStart,
+      windowEnd,
+      ...(g.release ? { release: g.release } : {}),
+      ...(g.service ? { service: g.service } : {}),
+      source: "otlp-file" as const,
+    };
+  });
+  return { rows, errors, skipped };
 }

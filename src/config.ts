@@ -20,13 +20,15 @@ export interface Config {
   sourceMaps: { file: string; map: string }[];
   thresholds: Thresholds;
   cacheTtlSeconds: number;
+  /** A feature-flag export (JSON) from production, relative to the repository root. */
+  flags?: string;
 }
 
 export class ConfigError extends Error {}
 
 export const CONFIG_FILE = "prodtruth.json";
 
-const KEYS = ["$schema", "import", "sentry", "tempo", "datadog", "honeycomb", "windowDays", "pathMap", "sourceMaps", "thresholds", "cacheTtlSeconds"];
+const KEYS = ["$schema", "import", "sentry", "tempo", "datadog", "honeycomb", "windowDays", "pathMap", "sourceMaps", "thresholds", "cacheTtlSeconds", "flags"];
 
 function obj(v: unknown, where: string): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) throw new ConfigError(`${where} must be an object.`);
@@ -113,6 +115,10 @@ export function parseConfig(text: string, where = CONFIG_FILE): Config {
   if (raw.cacheTtlSeconds !== undefined) {
     if (!Number.isInteger(raw.cacheTtlSeconds) || (raw.cacheTtlSeconds as number) < 0) throw new ConfigError("cacheTtlSeconds must be a whole number ≥ 0.");
     c.cacheTtlSeconds = raw.cacheTtlSeconds as number;
+  }
+  if (raw.flags !== undefined) {
+    if (typeof raw.flags !== "string" || !raw.flags) throw new ConfigError('flags is the path of a feature-flag export, like "flags/production.json".');
+    c.flags = raw.flags;
   }
   if (!c.import.length && !c.sentry && !c.tempo && !c.datadog && !c.honeycomb) throw new ConfigError(`${where} has no telemetry source. Add "import" (a span-stats file) or a backend (sentry, tempo, datadog, honeycomb).`);
   return c;

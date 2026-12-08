@@ -22,6 +22,8 @@ import { parseSchedules } from "../src/scheduled.js";
 import { scrub } from "../src/scrub.js";
 
 const tmp = (p: string) => mkdtempSync(join(tmpdir(), p));
+/** git with an identity, since CI runners have none configured. */
+const git = (dir: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: dir });
 
 async function cli(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, stdin?: string) {
   let stdout = "";
@@ -93,7 +95,7 @@ test("SF3: an OTLP file in import is detected and mapped to code", async () => {
   const spans = Array.from({ length: 30 }, (_, i) => ({ startTimeUnixNano: String(start + i * 6e10), endTimeUnixNano: String(start + i * 6e10 + 2e6), attributes: [{ key: "code.function", value: { stringValue: "refund" } }, { key: "code.filepath", value: { stringValue: "/app/src/billing/charge.ts" } }] }));
   writeFileSync(join(dir, "telemetry/traces.otlp.json"), `${JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans }] }] })}\n`);
   writeFileSync(join(dir, "prodtruth.json"), JSON.stringify({ import: ["telemetry/traces.otlp.json"], pathMap: [{ from: "/app/", to: "" }] }));
-  execFileSync("git", ["add", "-A"], { cwd: dir });
+  git(dir, "add", "-A");
   const r = JSON.parse((await cli(["facts", "src/billing/charge.ts#refund", "--json"], dir)).stdout);
   assert.equal(r.facts[0].calls.total, 30);
   assert.deepEqual(r.facts[0].sources, ["otlp-file"]);
@@ -143,7 +145,7 @@ test("SF5: flag exports in several shapes", () => {
 test("SF5: an early-exit guard on a negated off flag marks the function itself", async () => {
   const dir = demo();
   writeFileSync(join(dir, "src/billing/format.ts"), readFileSync(join(dir, "src/billing/format.ts"), "utf8").replace("export function formatCentsOld(cents: number): string {", 'export function formatCentsOld(cents: number): string {\n  if (!flags.isOn("legacy-discount")) return "";'));
-  execFileSync("git", ["commit", "-qam", "guard"], { cwd: dir });
+  git(dir, "commit", "-qam", "guard");
   const { l, data } = await loaded(dir);
   try {
     assert.deepEqual(data.facts.get("src/billing/format.ts#formatCentsOld")!.labels, ["flag-off"]);
@@ -159,8 +161,8 @@ test("N5: prune ranks deletion candidates and keeps scheduled and flagged code o
   writeFileSync(join(dir, "src/registry.ts"), 'export const jobs = ["oldTax"];\n');
   mkdirSync(join(dir, "test"));
   writeFileSync(join(dir, "test/format.test.ts"), 'import { formatCentsOld } from "../src/billing/format";\nformatCentsOld(1);\n');
-  execFileSync("git", ["add", "-A"], { cwd: dir });
-  execFileSync("git", ["commit", "-qm", "more"], { cwd: dir });
+  git(dir, "add", "-A");
+  git(dir, "commit", "-qm", "more");
   const { l, data } = await loaded(dir);
   try {
     const r = prune(data);
@@ -245,10 +247,10 @@ test("N3: hook --install merges into .claude/settings.json once", async () => {
 
 test("N4: annotations land on the changed lines, most important first, escaped for GitHub", async () => {
   const dir = demo();
-  execFileSync("git", ["checkout", "-q", "-b", "feature"], { cwd: dir });
+  git(dir, "checkout", "-q", "-b", "feature");
   writeFileSync(join(dir, "src/billing/ledger.ts"), readFileSync(join(dir, "src/billing/ledger.ts"), "utf8").replace("entries.push({ id, cents });", "entries.push({ id, cents: Math.round(cents) });"));
   writeFileSync(join(dir, "src/billing/webhooks.ts"), 'import { refund } from "./charge";\n');
-  execFileSync("git", ["commit", "-qam", "change"], { cwd: dir });
+  git(dir, "commit", "-qam", "change");
   const { l, data } = await loaded(dir);
   try {
     const a = renderAnnotations(prImpact(data, "main"));

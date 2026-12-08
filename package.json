@@ -10,7 +10,11 @@
     "coding agent",
     "claude code",
     "telemetry",
-    "hot path"
+    "hot path",
+    "dead code",
+    "heatmap",
+    "feature flags",
+    "pull request"
   ],
   "license": "MIT",
   "author": "git-ishaan",

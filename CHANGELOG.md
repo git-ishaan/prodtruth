@@ -6,6 +6,16 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ### Added
 
+- `prodtruth demo`: builds a small payments service with made-up telemetry and shows, from real facts, which "uncalled" functions production still uses.
+- Claude Code hook (`prodtruth hook`, `prodtruth hook --install`): a file's production facts go into the agent's context after it reads the file and before it edits it, once per session.
+- `prodtruth map`: a self-contained HTML treemap of the code, colored by production traffic, with a table view.
+- `prodtruth prune`: deletion candidates as a Markdown checklist, ranked by confidence (references, window, traffic in the file).
+- `prodtruth annotate` and Action line notes: hot paths, error-prone functions and deletions of live code marked on the PR diff.
+- OpenTelemetry Collector file-exporter output as an import (calls, errors, p50/p95 from spans with code attributes).
+- Scheduled entry points: crontab, Kubernetes CronJob, GitHub Actions schedules, Celery beat, Vercel crons and serverless schedules mark functions as `scheduled` instead of unobserved.
+- Feature flags: a production flag export (`flags` in prodtruth.json) marks code behind off flags as `flag-off`.
+- Sentry issue titles are scrubbed of personal data and secrets before they're cached or shown.
+
 - Span-statistics import (CSV or JSON) with a documented, validated schema; malformed rows are reported with row numbers.
 - Sentry adapter: issues from the last 14 days, attributed to the innermost in-app frame; only titles, links, counts and code locations are kept.
 - Tempo, Datadog and Honeycomb adapters querying by the OpenTelemetry `code.*` attributes.

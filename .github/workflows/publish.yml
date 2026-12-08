@@ -1,0 +1,33 @@
+name: Publish to npm
+
+# Runs only when started from GitHub: Actions → "Publish to npm" → Run workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # npm provenance, and trusted publishing once it's set up on npmjs.com
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Stop if this version is already on npm
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "prodtruth@$version" version >/dev/null 2>&1; then
+            echo "prodtruth@$version is already published. Bump the version first."; exit 1
+          fi
+      - run: npm publish --provenance --access public
+        env:
+          # A granular npm token with "bypass 2FA", stored as the NPM_TOKEN repository secret.
+          # With trusted publishing configured on npmjs.com, the secret can be deleted.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

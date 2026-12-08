@@ -1,6 +1,7 @@
 /** F1: Sentry issues → per-function error counts, through read-only API calls. Event payloads are never kept. */
 import type { Observation } from "./observations.js";
 import { SourceError } from "./observations.js";
+import { scrub } from "./scrub.js";
 
 export interface SentryConfig {
   org: string;
@@ -55,7 +56,8 @@ const PERIOD_DAYS = 14;
 
 /**
  * Reads unresolved issues from the last 14 days and the latest event of each, and returns one observation per
- * issue at its culprit frame. Only titles, links, counts, file, function, line and release are kept.
+ * issue at its culprit frame. Only titles (scrubbed of personal data and secrets), links, counts, file, function, line and
+ * release are kept.
  */
 export async function fetchSentry(cfg: SentryConfig, env: NodeJS.ProcessEnv, now = new Date()): Promise<Observation[]> {
   const token = env[cfg.tokenEnv];
@@ -111,7 +113,7 @@ export async function fetchSentry(cfg: SentryConfig, env: NodeJS.ProcessEnv, now
       windowEnd,
       ...(release ? { release } : {}),
       source: "sentry",
-      issues: [{ title: issue.title.slice(0, 200), ...(issue.permalink ? { url: issue.permalink } : {}), count }],
+      issues: [{ title: scrub(issue.title).slice(0, 200), ...(issue.permalink ? { url: issue.permalink } : {}), count }],
     });
   }
   return out;

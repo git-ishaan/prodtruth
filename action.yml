@@ -14,6 +14,10 @@ inputs:
     description: '"true" comments even when nothing hot or error-prone is touched'
     required: false
     default: "false"
+  annotations:
+    description: '"false" turns off the notes on changed lines in the diff (hot paths, error-prone functions, deletions of code that still runs)'
+    required: false
+    default: "true"
   github-token:
     description: Token for commenting (needs pull-requests write)
     required: false
@@ -55,6 +59,13 @@ runs:
           require("fs").writeFileSync(process.argv[2], r.comment ?? "");
           require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `hot=${r.impact.hot.length}\nerrorProne=${r.impact.errorProne.length}\n`);
         ' "$RUNNER_TEMP/prodtruth.json" "$RUNNER_TEMP/prodtruth.md"
+
+    - name: Annotate changed lines
+      if: inputs.annotations == 'true'
+      shell: bash
+      env:
+        BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+      run: node "$GITHUB_ACTION_PATH/dist/src/bin.js" annotate "$BASE"
 
     - name: Comment
       shell: bash

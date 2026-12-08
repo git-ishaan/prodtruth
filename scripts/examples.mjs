@@ -12,8 +12,8 @@ const bin = fileURLToPath(new URL("../dist/src/bin.js", import.meta.url));
 const dir = serviceRepo();
 const env = { ...process.env, NO_COLOR: "1", PRODTRUTH_CACHE_DIR: mkdtempSync(join(tmpdir(), "prodtruth-examples-")) };
 let failed = 0;
-const run = (args, okCodes = [0]) => {
-  const r = spawnSync(process.execPath, [bin, ...args], { cwd: dir, encoding: "utf8", env });
+const run = (args, okCodes = [0], input, cwd = dir) => {
+  const r = spawnSync(process.execPath, [bin, ...args], { cwd, encoding: "utf8", env, input });
   console.log(`$ prodtruth ${args.join(" ")}\n${(r.stdout + r.stderr).trim().split("\n").slice(0, 14).join("\n")}\n`);
   if (!okCodes.includes(r.status)) failed++, console.error(`^ exited ${r.status}\n`);
 };
@@ -42,6 +42,13 @@ run(["impact", "main"], [1]); // touches a hot path
 run(["impact", "main", "--json", "--quiet"], [1]);
 run(["comment", "main"]);
 run(["comment", "main", "--always", "--plain"]);
+run(["prune"]);
+run(["prune", "--json"]);
+run(["map", "--out", "map.html"]);
+run(["annotate", "main"]);
+run(["hook"], [0], JSON.stringify({ hook_event_name: "PostToolUse", session_id: "examples", tool_name: "Read", tool_input: { file_path: join(dir, "src/billing/charge.ts") } }));
+run(["hook", "--install"]);
+run(["demo", "--plain"], [0], undefined, tmpdir());
 run(["--version"]);
 
 // prodtruth serve, as an agent starts it.
